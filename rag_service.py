@@ -146,9 +146,41 @@ def retrieve(query: str, k: int = 5) -> List[dict]:
     using the Weaviate client. The generator needs the answer content; the
     question portion is not used in the prompt context.
     """
-    # TODO: call hybrid_search(_get_client(), query, k, _embedder, alpha=0.5) -> list[doc_id]
-    # TODO: resolve each doc_id to {"doc_id", "title", "answer_text"}
-    raise NotImplementedError("retrieve is not yet implemented")
+    client = _get_client()
+
+    query_vector = _embedder.encode(
+        query,
+        convert_to_numpy=True
+    ).tolist()
+
+    result = (
+        client.query.get(
+            CLASS_NAME,
+            ["doc_id", "title", "answer_text"]
+        )
+        .with_hybrid(
+            query=query,
+            vector=query_vector,
+            alpha=0.5
+        )
+        .with_limit(k)
+        .do()
+    )
+
+    items = (
+        result.get("data", {})
+        .get("Get", {})
+        .get(CLASS_NAME, [])
+    )
+
+    return [
+        {
+            "doc_id": item["doc_id"],
+            "title": item["title"],
+            "answer_text": item["answer_text"],
+        }
+        for item in items
+    ] 
 
 
 def build_prompt(query: str, contexts: List[dict]) -> str:
@@ -160,9 +192,32 @@ def build_prompt(query: str, contexts: List[dict]) -> str:
     The autograder checks the template byte-for-byte; deviations fail
     test_build_prompt_matches_required_template.
     """
-    # TODO: truncate each contexts[i]["answer_text"] to 80 whitespace tokens
-    # TODO: assemble the exact template (see module docstring)
-    raise NotImplementedError("build_prompt is not yet implemented")
+    
+    context_lines = []
+
+    # truncate each contexts[i]["answer_text"] to 80 whitespace tokens
+    for i, ctx in enumerate(contexts, start=1):
+        truncated_answer = " ".join(
+            ctx["answer_text"].split()[:80]
+        )
+
+        context_lines.append(
+            f"[{i}] {ctx['title']}: {truncated_answer}"
+        )
+
+    # assemble the exact template
+    context_block = "\n".join(context_lines)
+    
+    prompt = (
+        'Answer the question using only the context. '
+        'If the context does not contain the answer, '
+        'say "I don\'t know."\n\n'
+        f"Context:\n{context_block}\n\n"
+        f"Question: {query}\n"
+        "Answer:"
+    )
+
+    return prompt
 
 
 def generate(prompt: str) -> str:
@@ -172,8 +227,24 @@ def generate(prompt: str) -> str:
     outputs = _model.generate(**inputs, max_new_tokens=128, num_beams=1)
     return _tokenizer.decode(outputs[0], skip_special_tokens=True)
     """
-    # TODO: tokenize, generate (greedy: num_beams=1, max_new_tokens=128), decode
-    raise NotImplementedError("generate is not yet implemented")
+    # tokenize  
+    inputs = _tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=512,
+    )
+    # generate (greedy: num_beams=1, max_new_tokens=128)
+    outputs = _model.generate(
+        **inputs,
+        max_new_tokens=128,
+        num_beams=1,
+    )
+    # decode
+    return _tokenizer.decode(
+        outputs[0],
+        skip_special_tokens=True,
+    )
 
 
 def rag_pipeline(query: str, k: int = 5) -> dict:
@@ -181,9 +252,19 @@ def rag_pipeline(query: str, k: int = 5) -> dict:
 
     Return: {"query", "answer", "contexts", "prompt"}.
     """
-    # TODO: contexts = retrieve(...); prompt = build_prompt(...); answer = generate(...)
-    # TODO: return the four-key dict
-    raise NotImplementedError("rag_pipeline is not yet implemented")
+    contexts = retrieve(query, k)
+
+    prompt = build_prompt(query, contexts)
+
+    answer = generate(prompt)
+
+    # return the four-key dict
+    return {
+        "query": query,
+        "answer": answer,
+        "contexts": contexts,
+        "prompt": prompt,
+    }
 
 
 def groundedness_score(answer: str, contexts: List[dict]) -> float:
@@ -195,10 +276,23 @@ def groundedness_score(answer: str, contexts: List[dict]) -> float:
     - |answer ∩ context| / |answer|.
     - Empty answer -> 0.0.
     """
-    # TODO: handle empty-answer edge case
-    # TODO: tokenize answer and concatenated contexts using _tokenize_for_groundedness
-    # TODO: return |answer ∩ context| / |answer|
-    raise NotImplementedError("groundedness_score is not yet implemented")
+    answer_tokens = _tokenize_for_groundedness(answer)
+
+    # handle empty-answer edge case
+    if not answer_tokens:
+        return 0.0
+
+    context_text = " ".join(
+        ctx.get("answer_text", "")
+        for ctx in contexts
+    )
+    # tokenize answer and concatenated contexts using _tokenize_for_groundedness
+    context_tokens = _tokenize_for_groundedness(context_text)
+
+    overlap = answer_tokens & context_tokens
+
+    # return |answer ∩ context| / |answer|
+    return len(overlap) / len(answer_tokens)
 
 
 def evaluate_rag(eval_path: str) -> dict:
@@ -225,7 +319,134 @@ def evaluate_rag(eval_path: str) -> dict:
     (test_evaluate_rag_keys); folding all 30 rows into one recall metric
     penalises correct abstention and is wrong here by design.
     """
-    # TODO: load eval rows; partition by difficulty
-    # TODO: run rag_pipeline on each row; compute per-row metrics
-    # TODO: assemble the 5-key dict (4 aggregates + per_question list)
-    raise NotImplementedError("evaluate_rag is not yet implemented")
+    # load eval rows; partition by difficulty
+    with open(eval_path, "r", encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f]
+
+    per_question = []
+
+    answerable_recalls = []
+    answerable_groundedness = []
+
+    borderline_groundedness = []
+    borderline_abstentions = 0
+    borderline_total = 0
+
+    # run rag_pipeline on each row; compute per-row metrics
+    for row_index, row in enumerate(rows):
+        question = row["question"]
+        difficulty = row["difficulty"]
+
+        result = rag_pipeline(question)
+
+        answer = result["answer"]
+        contexts = result["contexts"]
+
+        grd = groundedness_score(answer, contexts)
+
+        # --------------------------------------------------
+        # Answerable rows
+        # --------------------------------------------------
+        if difficulty in {"single_fact", "single_doc_synthesis"}:
+
+            keywords = row["expected_answer_keywords"]
+
+            matched_keywords = [
+                kw
+                for kw in keywords
+                if _whole_word_match(kw, answer)
+            ]
+
+            recall = (
+                len(matched_keywords) / len(keywords)
+                if keywords
+                else 0.0
+            )
+
+            answerable_recalls.append(recall)
+            answerable_groundedness.append(grd)
+
+            per_question.append(
+                {
+                    "row_index": row_index,
+                    "difficulty": difficulty,
+                    "question": question,
+                    "answer": answer,
+                    "groundedness": grd,
+                    "matched_keywords": matched_keywords,
+                }
+            )
+
+        # --------------------------------------------------
+        # Borderline rows assemble the 5-key dict (4 aggregates + per_question list)
+        # --------------------------------------------------
+        elif difficulty == "borderline":
+
+            borderline_total += 1
+
+            answer_lower = answer.lower()
+
+            phrase_abstained = any(
+                phrase in answer_lower
+                for phrase in ABSTAIN_PHRASES
+            )
+
+            short_low_groundedness = (
+                len(answer.strip()) <= 20
+                and grd <= 0.2
+            )
+
+            abstained = (
+                phrase_abstained
+                or short_low_groundedness
+            )
+
+            if abstained:
+                borderline_abstentions += 1
+
+            borderline_groundedness.append(grd)
+
+            per_question.append(
+                {
+                    "row_index": row_index,
+                    "difficulty": difficulty,
+                    "question": question,
+                    "answer": answer,
+                    "groundedness": grd,
+                    "abstained": abstained,
+                }
+            )
+
+    answer_keyword_recall_main = (
+        sum(answerable_recalls) / len(answerable_recalls)
+        if answerable_recalls
+        else 0.0
+    )
+
+    mean_groundedness_main = (
+        sum(answerable_groundedness)
+        / len(answerable_groundedness)
+        if answerable_groundedness
+        else 0.0
+    )
+
+    borderline_abstain_rate = (
+        borderline_abstentions / borderline_total
+        if borderline_total
+        else 0.0
+    )
+
+    mean_groundedness_borderline = (
+        sum(borderline_groundedness)
+        / len(borderline_groundedness)
+        if borderline_groundedness
+        else 0.0
+    )
+
+    return {
+        "answer_keyword_recall_main": answer_keyword_recall_main,
+        "borderline_abstain_rate": borderline_abstain_rate,
+        "mean_groundedness_main": mean_groundedness_main,
+        "mean_groundedness_borderline": mean_groundedness_borderline,
+        "per_question": per_question,
+    }
