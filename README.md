@@ -1,87 +1,132 @@
-# Module 8 Integration — Retrieval-Augmented Service
+# Module 8 Integration — RAG Service
 
-Build a complete retrieval-augmented mini-service: retrieve top-k context from
-Weaviate, construct a context-injected prompt, call `flan-t5-base`, return the
-answer with the retrieved context, and evaluate end-to-end on a 30-question set.
+## Overview
 
-Full assignment instructions are on the **Integration Task page** in
-TalentLMS → Module 8 → Integration Task.
+This project implements a Retrieval-Augmented Generation (RAG) service using Weaviate for retrieval and Google FLAN-T5 Base for answer generation. The system retrieves relevant documents from a Stack Exchange corpus using hybrid retrieval, constructs a context-aware prompt, generates an answer based only on the retrieved evidence, and evaluates the results using answer keyword recall, groundedness, and abstention metrics.
 
-> **TODO (replace this README before submitting):** Rewrite this file to cover
-> the five sections in Task 9 of the guide — Overview, Setup, How to run it,
-> Eval output (paste your `evaluate_rag` result here including the four headline
-> metric keys), and Known limitations. The autograder will not accept this
-> placeholder README.
+The RAG pipeline consists of:
+
+1. Hybrid retrieval from Weaviate.
+2. Prompt construction using retrieved context.
+3. Answer generation with FLAN-T5 Base.
+4. Evaluation on a 30-question benchmark dataset.
+
+---
 
 ## Setup
 
-1. Bring up Weaviate locally:
-   ```bash
-   docker run -d --name weaviate-int \
-     -p 8080:8080 \
-     -e DEFAULT_VECTORIZER_MODULE=none \
-     -e ENABLE_MODULES= \
-     -e PERSISTENCE_DATA_PATH=/var/lib/weaviate \
-     semitechnologies/weaviate:1.24.10
-   ```
+### Install dependencies
 
-2. Install dependencies (cached from the lab — should be fast):
-   ```bash
-   pip install -r requirements.txt
-   ```
+```bash
+pip install -r requirements.txt
+```
 
-3. Ingest the corpus once (idempotent — safe to re-run):
-   ```bash
-   python ingest.py
-   ```
+### Start Weaviate
 
-4. Implement `rag_service.py` (the 6 functions: `retrieve`, `build_prompt`,
-   `generate`, `rag_pipeline`, `groundedness_score`, `evaluate_rag`).
+```bash
+docker ps
+curl http://localhost:8080/v1/.well-known/ready
+```
 
-5. Replace the `pytest.fail(...)` stubs in `tests/test_rag.py` with real
-   assertions (3 required tests).
+### Ingest the corpus
 
-6. Run the autograder locally:
-   ```bash
-   pytest tests/ -v
-   ```
+```bash
+python ingest.py
+```
 
-7. Open a PR on branch `integration-8-rag-service`.
+### Run tests
 
-## What to Expect from the Canonical Baseline
+```bash
+pytest tests/ -v
+```
 
-See the guide's framing block (top of the Integration Task page) for the
-expected ranges of the four headline evaluation metrics under the canonical
-methodology. The low main-keyword-recall result is **expected** and is a
-property of the generator under the abstention prompt — not a bug in your
-pipeline.
+---
 
-The Tier 1 challenge formalises this with an intervention experiment.
+## How to Run
 
-## PR description must include
+Example usage:
 
-- The full `evaluate_rag` output (all four headline metric keys).
-- Two example queries with answers + groundedness scores (one high, one low).
-- Paste your PR URL into TalentLMS → Module 8 → Integration Task.
+```python
+from rag_service import rag_pipeline
 
-## Files
+result = rag_pipeline(
+    "How do I create a Python virtual environment?"
+)
 
-- `rag_service.py` — your implementation (6 functions; `STOPWORDS` and
-  `ABSTAIN_PHRASES` constants are pre-populated — do not modify).
-- `index_helpers.py` — provided helpers: `index_corpus_if_needed`,
-  `bm25_search`, `dense_search`, `hybrid_search` (you don't implement these).
-- `ingest.py` — runnable driver (no edits needed).
-- `data/corpus.jsonl` — same technical-Q&A corpus as the lab.
-- `data/rag_eval.jsonl` — 30-row eval set (`single_fact` / `single_doc_synthesis`
-  / `borderline` mix).
-- `tests/test_rag.py` — 3 learner-written test stubs (replace `pytest.fail`).
-- `tests/test_autograder.py` — 11 autograder tests.
-- `LICENSE` + `ATTRIBUTION.md` — corpus license (CC BY-SA) and attribution.
+print(result["answer"])
+```
 
-## Resubmissions
+Returned structure:
 
-Accepted through Saturday of the assignment week.
+```python
+{
+    "query": "...",
+    "answer": "...",
+    "contexts": [...],
+    "prompt": "..."
+}
+```
 
-## License
+---
 
-This repository is provided for educational use only. See [LICENSE](LICENSE) for terms. Corpus content is governed separately by the CC BY-SA notices in [ATTRIBUTION.md](ATTRIBUTION.md) and `data/LICENSE`.
+## Eval Output
+
+Evaluation was run using:
+
+```python
+from rag_service import evaluate_rag
+
+results = evaluate_rag("data/rag_eval.jsonl")
+print(results)
+```
+
+Results:
+
+```text
+answer_keyword_recall_main: 0.008
+borderline_abstain_rate: 0.8
+mean_groundedness_main: 0.593
+mean_groundedness_borderline: 0.733
+```
+
+Example per-question outputs:
+
+High groundedness example:
+
+```text
+Question:
+What is the typical structure of an Android app's storage components according to the Link2sd discussion?
+
+Answer:
+/data/data
+
+Groundedness:
+1.0
+```
+
+Low groundedness example:
+
+```text
+Question:
+What does this corpus recommend for improving website loading speed?
+
+Answer:
+I don't know.
+
+Groundedness:
+0.0
+```
+
+---
+
+## Known Limitations
+
+1. The baseline answer keyword recall is expected to be very low with the required FLAN-T5 Base configuration and abstention prompt. The model frequently abstains even when relevant evidence exists.
+
+2. FLAN-T5 has a limited context window, requiring retrieved passages to be truncated before generation.
+
+3. The groundedness metric relies on token overlap and cannot detect semantic similarity or paraphrasing.
+
+4. The stopword list is English-only and may not generalize to multilingual datasets.
+
+5. Retrieval quality directly affects generation quality. If relevant documents are not retrieved, the model cannot generate a grounded answer.
